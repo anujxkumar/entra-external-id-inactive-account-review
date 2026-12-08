@@ -1,0 +1,351 @@
+{
+  "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
+  "contentVersion": "1.0.0.0",
+  "metadata": {
+    "description": "Signed-in review front door (Azure Functions Flex Consumption + Easy Auth) for the External ID inactive-account Logic Apps. Deploy once; it serves every External ID tenant. v4.1: storage account may be in another resource group or subscription (same tenant)."
+  },
+  "parameters": {
+    "functionAppName": {
+      "type": "string",
+      "maxLength": 60,
+      "metadata": {
+        "description": "Function App name (your naming convention). Becomes <name>.azurewebsites.net."
+      }
+    },
+    "hostingPlanName": {
+      "type": "string",
+      "metadata": {
+        "description": "Flex Consumption plan name."
+      }
+    },
+    "storageAccountName": {
+      "type": "string",
+      "metadata": {
+        "description": "EXISTING StorageV2 account (can be in another resource group or subscription of the same tenant). If Defender malware scanning is on, exclude prefixes azure-webjobs- and app-package- first."
+      }
+    },
+    "storageSubscriptionId": {
+      "type": "string",
+      "defaultValue": "[subscription().subscriptionId]",
+      "metadata": {
+        "description": "Subscription ID of the storage account. Default = this subscription."
+      }
+    },
+    "storageResourceGroup": {
+      "type": "string",
+      "defaultValue": "[resourceGroup().name]",
+      "metadata": {
+        "description": "Resource group of the storage account. Default = this resource group."
+      }
+    },
+    "deploymentContainerName": {
+      "type": "string",
+      "defaultValue": "",
+      "metadata": {
+        "description": "Container for the code package. Empty = app-package-<functionAppName>."
+      }
+    },
+    "signInClientId": {
+      "type": "string",
+      "metadata": {
+        "description": "Application (client) ID of the sign-in app registration in the workforce tenant."
+      }
+    },
+    "signInTenantId": {
+      "type": "string",
+      "defaultValue": "[subscription().tenantId]",
+      "metadata": {
+        "description": "Workforce tenant ID."
+      }
+    },
+    "approverRole": {
+      "type": "string",
+      "defaultValue": "ExtID.Approver",
+      "metadata": {
+        "description": "App role value required to use the review page."
+      }
+    },
+    "assignStorageRoles": {
+      "type": "bool",
+      "defaultValue": true,
+      "metadata": {
+        "description": "Grant the Function identity Storage Blob Data Owner on its 3 containers only (needs Owner or User Access Administrator). Set false if the roles already exist."
+      }
+    },
+    "instanceMemoryMB": {
+      "type": "int",
+      "defaultValue": 2048,
+      "allowedValues": [
+        512,
+        2048,
+        4096
+      ]
+    },
+    "maximumInstanceCount": {
+      "type": "int",
+      "defaultValue": 40
+    },
+    "location": {
+      "type": "string",
+      "defaultValue": "[resourceGroup().location]"
+    }
+  },
+  "variables": {
+    "pkg": "[if(empty(parameters('deploymentContainerName')), take(concat('app-package-', toLower(parameters('functionAppName'))), 63), parameters('deploymentContainerName'))]",
+    "containers": [
+      "azure-webjobs-hosts",
+      "azure-webjobs-secrets",
+      "[if(empty(parameters('deploymentContainerName')), take(concat('app-package-', toLower(parameters('functionAppName'))), 63), parameters('deploymentContainerName'))]"
+    ],
+    "blobEndpoint": "[concat('https://', parameters('storageAccountName'), '.blob.', environment().suffixes.storage)]",
+    "blobDataOwner": "b7e6dc6d-f1e8-4753-8033-0f276bb0955b"
+  },
+  "resources": [
+    {
+      "type": "Microsoft.Resources/deployments",
+      "apiVersion": "2022-09-01",
+      "name": "[concat(parameters('functionAppName'),'-storage-containers')]",
+      "subscriptionId": "[parameters('storageSubscriptionId')]",
+      "resourceGroup": "[parameters('storageResourceGroup')]",
+      "properties": {
+        "mode": "Incremental",
+        "expressionEvaluationOptions": {
+          "scope": "inner"
+        },
+        "parameters": {
+          "storageAccountName": {
+            "value": "[parameters('storageAccountName')]"
+          },
+          "containers": {
+            "value": "[variables('containers')]"
+          }
+        },
+        "template": {
+          "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
+          "contentVersion": "1.0.0.0",
+          "parameters": {
+            "storageAccountName": {
+              "type": "string"
+            },
+            "containers": {
+              "type": "array"
+            }
+          },
+          "resources": [
+            {
+              "type": "Microsoft.Storage/storageAccounts/blobServices/containers",
+              "apiVersion": "2023-05-01",
+              "name": "[concat(parameters('storageAccountName'), '/default/', parameters('containers')[copyIndex()])]",
+              "copy": {
+                "name": "containerLoop",
+                "count": "[length(parameters('containers'))]"
+              },
+              "properties": {
+                "publicAccess": "None"
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "type": "Microsoft.Web/serverfarms",
+      "apiVersion": "2023-12-01",
+      "name": "[parameters('hostingPlanName')]",
+      "location": "[parameters('location')]",
+      "kind": "functionapp",
+      "sku": {
+        "name": "FC1",
+        "tier": "FlexConsumption"
+      },
+      "properties": {
+        "reserved": true
+      }
+    },
+    {
+      "type": "Microsoft.Web/sites",
+      "apiVersion": "2023-12-01",
+      "name": "[parameters('functionAppName')]",
+      "location": "[parameters('location')]",
+      "kind": "functionapp,linux",
+      "identity": {
+        "type": "SystemAssigned"
+      },
+      "dependsOn": [
+        "[resourceId('Microsoft.Web/serverfarms', parameters('hostingPlanName'))]",
+        "[resourceId(parameters('storageSubscriptionId'), parameters('storageResourceGroup'), 'Microsoft.Resources/deployments', concat(parameters('functionAppName'),'-storage-containers'))]"
+      ],
+      "properties": {
+        "serverFarmId": "[resourceId('Microsoft.Web/serverfarms', parameters('hostingPlanName'))]",
+        "httpsOnly": true,
+        "siteConfig": {
+          "minTlsVersion": "1.2",
+          "ftpsState": "Disabled",
+          "http20Enabled": true,
+          "appSettings": [
+            {
+              "name": "AzureWebJobsStorage__accountName",
+              "value": "[parameters('storageAccountName')]"
+            },
+            {
+              "name": "APPROVER_ROLE",
+              "value": "[parameters('approverRole')]"
+            },
+            {
+              "name": "LA_AUDIENCE",
+              "value": "https://management.azure.com/"
+            }
+          ]
+        },
+        "functionAppConfig": {
+          "deployment": {
+            "storage": {
+              "type": "blobContainer",
+              "value": "[concat(variables('blobEndpoint'), '/', variables('pkg'))]",
+              "authentication": {
+                "type": "SystemAssignedIdentity"
+              }
+            }
+          },
+          "scaleAndConcurrency": {
+            "maximumInstanceCount": "[parameters('maximumInstanceCount')]",
+            "instanceMemoryMB": "[parameters('instanceMemoryMB')]"
+          },
+          "runtime": {
+            "name": "python",
+            "version": "3.11"
+          }
+        }
+      }
+    },
+    {
+      "type": "Microsoft.Web/sites/config",
+      "apiVersion": "2023-12-01",
+      "name": "[concat(parameters('functionAppName'), '/authsettingsV2')]",
+      "dependsOn": [
+        "[resourceId('Microsoft.Web/sites', parameters('functionAppName'))]"
+      ],
+      "properties": {
+        "platform": {
+          "enabled": true
+        },
+        "globalValidation": {
+          "requireAuthentication": true,
+          "unauthenticatedClientAction": "RedirectToLoginPage",
+          "redirectToProvider": "azureactivedirectory"
+        },
+        "httpSettings": {
+          "requireHttps": true
+        },
+        "login": {
+          "tokenStore": {
+            "enabled": false
+          }
+        },
+        "identityProviders": {
+          "azureActiveDirectory": {
+            "enabled": true,
+            "registration": {
+              "openIdIssuer": "[concat('https://login.microsoftonline.com/', parameters('signInTenantId'), '/v2.0')]",
+              "clientId": "[parameters('signInClientId')]"
+            },
+            "validation": {
+              "allowedAudiences": [
+                "[parameters('signInClientId')]",
+                "[concat('api://', parameters('signInClientId'))]"
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "condition": "[parameters('assignStorageRoles')]",
+      "type": "Microsoft.Resources/deployments",
+      "apiVersion": "2022-09-01",
+      "name": "[concat(parameters('functionAppName'),'-storage-roles')]",
+      "subscriptionId": "[parameters('storageSubscriptionId')]",
+      "resourceGroup": "[parameters('storageResourceGroup')]",
+      "dependsOn": [
+        "[resourceId('Microsoft.Web/sites', parameters('functionAppName'))]",
+        "[resourceId(parameters('storageSubscriptionId'), parameters('storageResourceGroup'), 'Microsoft.Resources/deployments', concat(parameters('functionAppName'),'-storage-containers'))]"
+      ],
+      "properties": {
+        "mode": "Incremental",
+        "expressionEvaluationOptions": {
+          "scope": "inner"
+        },
+        "parameters": {
+          "storageAccountName": {
+            "value": "[parameters('storageAccountName')]"
+          },
+          "containers": {
+            "value": "[variables('containers')]"
+          },
+          "principalId": {
+            "value": "[reference(resourceId('Microsoft.Web/sites', parameters('functionAppName')), '2023-12-01', 'full').identity.principalId]"
+          },
+          "siteId": {
+            "value": "[resourceId('Microsoft.Web/sites', parameters('functionAppName'))]"
+          }
+        },
+        "template": {
+          "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
+          "contentVersion": "1.0.0.0",
+          "parameters": {
+            "storageAccountName": {
+              "type": "string"
+            },
+            "containers": {
+              "type": "array"
+            },
+            "principalId": {
+              "type": "string"
+            },
+            "siteId": {
+              "type": "string"
+            }
+          },
+          "variables": {
+            "blobDataOwner": "b7e6dc6d-f1e8-4753-8033-0f276bb0955b"
+          },
+          "resources": [
+            {
+              "type": "Microsoft.Authorization/roleAssignments",
+              "apiVersion": "2022-04-01",
+              "copy": {
+                "name": "roleLoop",
+                "count": "[length(parameters('containers'))]"
+              },
+              "name": "[guid(resourceId('Microsoft.Storage/storageAccounts/blobServices/containers', parameters('storageAccountName'), 'default', parameters('containers')[copyIndex()]), parameters('siteId'), variables('blobDataOwner'))]",
+              "scope": "[concat('Microsoft.Storage/storageAccounts/', parameters('storageAccountName'), '/blobServices/default/containers/', parameters('containers')[copyIndex()])]",
+              "properties": {
+                "roleDefinitionId": "[subscriptionResourceId('Microsoft.Authorization/roleDefinitions', variables('blobDataOwner'))]",
+                "principalId": "[parameters('principalId')]",
+                "principalType": "ServicePrincipal"
+              }
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "outputs": {
+    "functionPrincipalId": {
+      "type": "string",
+      "value": "[reference(resourceId('Microsoft.Web/sites', parameters('functionAppName')), '2023-12-01', 'full').identity.principalId]"
+    },
+    "functionHostName": {
+      "type": "string",
+      "value": "[reference(resourceId('Microsoft.Web/sites', parameters('functionAppName')), '2023-12-01').defaultHostName]"
+    },
+    "signInRedirectUri": {
+      "type": "string",
+      "value": "[concat('https://', reference(resourceId('Microsoft.Web/sites', parameters('functionAppName')), '2023-12-01').defaultHostName, '/.auth/login/aad/callback')]"
+    },
+    "packageContainer": {
+      "type": "string",
+      "value": "[variables('pkg')]"
+    }
+  }
+}

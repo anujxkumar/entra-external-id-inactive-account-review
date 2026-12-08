@@ -1,0 +1,1199 @@
+{
+  "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
+  "contentVersion": "1.0.0.0",
+  "metadata": {
+    "description": "Power Pages (Entra External ID) inactive account review: Key Vault + 2 Logic Apps (weekly report, review/disable page)."
+  },
+  "parameters": {
+    "externalTenantId": {
+      "type": "string",
+      "metadata": {
+        "description": "Entra External ID tenant id (the Power Pages customer tenant)"
+      }
+    },
+    "clientId": {
+      "type": "string",
+      "metadata": {
+        "description": "Application (client) id of the app registration in the External ID tenant (Graph User.ReadWrite.All + AuditLog.Read.All, admin consent)"
+      }
+    },
+    "tenantLabel": {
+      "type": "string",
+      "defaultValue": "",
+      "maxLength": 20,
+      "metadata": {
+        "description": "Short label shown in email subjects, e.g. External or HIPAA (letters/digits)."
+      }
+    },
+    "mailFrom": {
+      "type": "string",
+      "metadata": {
+        "description": "Sending mailbox UPN in this (workforce) tenant"
+      }
+    },
+    "mailTo": {
+      "type": "string",
+      "metadata": {
+        "description": "Recipients, comma separated"
+      }
+    },
+    "inactiveDays": {
+      "type": "int",
+      "defaultValue": 180,
+      "metadata": {
+        "description": "Days without sign-in before an account is listed"
+      }
+    },
+    "excludeIds": {
+      "type": "array",
+      "defaultValue": [],
+      "metadata": {
+        "description": "External ID user object ids (lower case) never listed or disabled"
+      }
+    },
+    "sendWhenEmpty": {
+      "type": "bool",
+      "defaultValue": false,
+      "metadata": {
+        "description": "Send the weekly email even when no account is inactive"
+      }
+    },
+    "useExistingKeyVault": {
+      "type": "bool",
+      "defaultValue": true,
+      "metadata": {
+        "description": "true = use an existing Key Vault (enter its name below); false = create a new one"
+      }
+    },
+    "keyVaultName": {
+      "type": "string",
+      "defaultValue": "",
+      "metadata": {
+        "description": "Existing Key Vault name (or name for the new one; leave empty to generate kv-extid-<unique>)"
+      }
+    },
+    "keyVaultResourceGroup": {
+      "type": "string",
+      "defaultValue": "[resourceGroup().name]",
+      "metadata": {
+        "description": "Resource group of the existing Key Vault (same subscription)"
+      }
+    },
+    "keyVaultUsesRbac": {
+      "type": "bool",
+      "defaultValue": true,
+      "metadata": {
+        "description": "true if the vault uses 'Azure role-based access control'; false if it uses 'Vault access policy' (Key Vault > Access configuration)"
+      }
+    },
+    "secretName": {
+      "type": "string",
+      "defaultValue": "extid-graph-client-secret",
+      "metadata": {
+        "description": "Name of the secret that will hold the External ID app client secret"
+      }
+    },
+    "adminObjectId": {
+      "type": "string",
+      "defaultValue": "",
+      "metadata": {
+        "description": "Optional: object id of the admin who will store the secret (gets Key Vault Secrets Officer)"
+      }
+    },
+    "location": {
+      "type": "string",
+      "defaultValue": "[resourceGroup().location]"
+    },
+    "reportLogicAppName": {
+      "type": "string",
+      "defaultValue": "",
+      "metadata": {
+        "description": "Name of the weekly report Logic App (your naming convention). Empty = la-extid-inactive-user-report[-label]."
+      }
+    },
+    "bulkLogicAppName": {
+      "type": "string",
+      "defaultValue": "",
+      "metadata": {
+        "description": "Name of the review/disable Logic App (your naming convention). Empty = la-extid-bulk-disable[-label]."
+      }
+    },
+    "titlePrefix": {
+      "type": "string",
+      "defaultValue": "",
+      "metadata": {
+        "description": "Email subject prefix. Empty = 'Power Pages' or 'Power Pages (<label>)'."
+      }
+    },
+    "reviewUrl": {
+      "type": "string",
+      "metadata": {
+        "description": "Review link used in the report email: https://<function app>.azurewebsites.net/api/review?t=<tenantKey>"
+      }
+    },
+    "reviewFunctionAppId": {
+      "type": "string",
+      "metadata": {
+        "description": "Application (client) ID of the review Function App's managed identity. Only this identity may call the bulk-disable Logic App."
+      }
+    },
+    "reviewIssuerTenantId": {
+      "type": "string",
+      "defaultValue": "[subscription().tenantId]",
+      "metadata": {
+        "description": "Workforce tenant ID that issues the Function App's token."
+      }
+    },
+    "reviewAudience": {
+      "type": "string",
+      "defaultValue": "https://management.azure.com/",
+      "metadata": {
+        "description": "Token audience the Function App requests (keep default)."
+      }
+    }
+  },
+  "variables": {
+    "kvName": "[if(empty(parameters('keyVaultName')), concat('kv-extid-', uniqueString(resourceGroup().id)), parameters('keyVaultName'))]",
+    "kvRg": "[if(parameters('useExistingKeyVault'), parameters('keyVaultResourceGroup'), resourceGroup().name)]",
+    "suffix": "[if(empty(parameters('tenantLabel')), '', concat('-', toLower(parameters('tenantLabel'))))]",
+    "laReport": "[if(empty(parameters('reportLogicAppName')), concat('la-extid-inactive-user-report', variables('suffix')), parameters('reportLogicAppName'))]",
+    "laBulk": "[if(empty(parameters('bulkLogicAppName')), concat('la-extid-bulk-disable', variables('suffix')), parameters('bulkLogicAppName'))]",
+    "titlePrefix": "[if(not(empty(parameters('titlePrefix'))), parameters('titlePrefix'), if(empty(parameters('tenantLabel')), 'Power Pages', concat('Power Pages (', parameters('tenantLabel'), ')')))]"
+  },
+  "resources": [
+    {
+      "type": "Microsoft.KeyVault/vaults",
+      "apiVersion": "2023-07-01",
+      "name": "[variables('kvName')]",
+      "location": "[parameters('location')]",
+      "properties": {
+        "tenantId": "[subscription().tenantId]",
+        "sku": {
+          "family": "A",
+          "name": "standard"
+        },
+        "enableRbacAuthorization": true,
+        "enableSoftDelete": true,
+        "softDeleteRetentionInDays": 90,
+        "publicNetworkAccess": "Enabled"
+      },
+      "condition": "[not(parameters('useExistingKeyVault'))]"
+    },
+    {
+      "type": "Microsoft.Logic/workflows",
+      "apiVersion": "2019-05-01",
+      "name": "[variables('laBulk')]",
+      "location": "[parameters('location')]",
+      "identity": {
+        "type": "SystemAssigned"
+      },
+      "properties": {
+        "state": "Enabled",
+        "definition": {
+          "$schema": "https://schema.management.azure.com/providers/Microsoft.Logic/schemas/2016-06-01/workflowdefinition.json#",
+          "contentVersion": "1.0.0.0",
+          "parameters": {
+            "externalTenantId": {
+              "type": "String",
+              "defaultValue": ""
+            },
+            "clientId": {
+              "type": "String",
+              "defaultValue": ""
+            },
+            "keyVaultUri": {
+              "type": "String",
+              "defaultValue": ""
+            },
+            "secretName": {
+              "type": "String",
+              "defaultValue": "extid-graph-client-secret"
+            },
+            "inactiveDays": {
+              "type": "Int",
+              "defaultValue": 90
+            },
+            "mailFrom": {
+              "type": "String",
+              "defaultValue": ""
+            },
+            "mailTo": {
+              "type": "String",
+              "defaultValue": ""
+            },
+            "excludeIds": {
+              "type": "Array",
+              "defaultValue": []
+            },
+            "titlePrefix": {
+              "type": "String",
+              "defaultValue": "Power Pages"
+            }
+          },
+          "triggers": {
+            "manual": {
+              "type": "Request",
+              "kind": "Http",
+              "inputs": {
+                "method": "GET"
+              }
+            }
+          },
+          "actions": {
+            "Init_Users": {
+              "type": "InitializeVariable",
+              "runAfter": {},
+              "inputs": {
+                "variables": [
+                  {
+                    "name": "users",
+                    "type": "array",
+                    "value": []
+                  }
+                ]
+              }
+            },
+            "Init_NextUrl": {
+              "type": "InitializeVariable",
+              "runAfter": {
+                "Init_Users": [
+                  "Succeeded"
+                ]
+              },
+              "inputs": {
+                "variables": [
+                  {
+                    "name": "nextUrl",
+                    "type": "string",
+                    "value": "https://graph.microsoft.com/v1.0/users?$select=id,displayName,mail,userPrincipalName,accountEnabled,identities,createdDateTime,signInActivity&$top=500"
+                  }
+                ]
+              }
+            },
+            "Init_Results": {
+              "type": "InitializeVariable",
+              "runAfter": {
+                "Init_NextUrl": [
+                  "Succeeded"
+                ]
+              },
+              "inputs": {
+                "variables": [
+                  {
+                    "name": "results",
+                    "type": "array",
+                    "value": []
+                  }
+                ]
+              }
+            },
+            "Main": {
+              "type": "Scope",
+              "runAfter": {
+                "Init_Results": [
+                  "Succeeded"
+                ]
+              },
+              "actions": {
+                "Get_Request": {
+                  "type": "Compose",
+                  "runAfter": {},
+                  "inputs": {
+                    "mode": "@{toLower(coalesce(triggerOutputs()?['queries']?['mode'], 'view'))}",
+                    "exclude": "@split(toLower(coalesce(triggerOutputs()?['queries']?['exclude'], '')), ',')",
+                    "fresh": "@less(sub(ticks(utcNow()), int(coalesce(triggerOutputs()?['queries']?['ts'], '0'))), 9000000000)",
+                    "only": "@{toLower(trim(coalesce(triggerOutputs()?['queries']?['only'], '')))}",
+                    "approvedBy": "@{replace(replace(coalesce(triggerOutputs()?['headers']?['X-Approved-By'], triggerOutputs()?['headers']?['x-approved-by'], 'unknown'), '<', '&lt;'), '>', '&gt;')}"
+                  }
+                },
+                "Get_Secret": {
+                  "type": "Http",
+                  "runAfter": {
+                    "Get_Request": [
+                      "Succeeded"
+                    ]
+                  },
+                  "inputs": {
+                    "method": "GET",
+                    "uri": "@{parameters('keyVaultUri')}/secrets/@{parameters('secretName')}?api-version=7.4",
+                    "authentication": {
+                      "type": "ManagedServiceIdentity",
+                      "audience": "https://vault.azure.net"
+                    }
+                  },
+                  "runtimeConfiguration": {
+                    "secureData": {
+                      "properties": [
+                        "outputs"
+                      ]
+                    }
+                  }
+                },
+                "Read_All_Users": {
+                  "type": "Until",
+                  "runAfter": {
+                    "Get_Secret": [
+                      "Succeeded"
+                    ]
+                  },
+                  "expression": "@equals(variables('nextUrl'), '')",
+                  "limit": {
+                    "count": 100,
+                    "timeout": "PT30M"
+                  },
+                  "actions": {
+                    "Get_Page": {
+                      "type": "Http",
+                      "runAfter": {},
+                      "inputs": {
+                        "method": "GET",
+                        "uri": "@variables('nextUrl')",
+                        "authentication": {
+                          "type": "ActiveDirectoryOAuth",
+                          "authority": "https://login.microsoftonline.com",
+                          "tenant": "@parameters('externalTenantId')",
+                          "audience": "https://graph.microsoft.com",
+                          "clientId": "@parameters('clientId')",
+                          "secret": "@body('Get_Secret')?['value']"
+                        }
+                      },
+                      "runtimeConfiguration": {
+                        "secureData": {
+                          "properties": [
+                            "inputs"
+                          ]
+                        }
+                      }
+                    },
+                    "Merge_Page": {
+                      "type": "Compose",
+                      "runAfter": {
+                        "Get_Page": [
+                          "Succeeded"
+                        ]
+                      },
+                      "inputs": "@union(variables('users'), coalesce(body('Get_Page')?['value'], json('[]')))"
+                    },
+                    "Set_Users": {
+                      "type": "SetVariable",
+                      "runAfter": {
+                        "Merge_Page": [
+                          "Succeeded"
+                        ]
+                      },
+                      "inputs": {
+                        "name": "users",
+                        "value": "@outputs('Merge_Page')"
+                      }
+                    },
+                    "Set_NextUrl": {
+                      "type": "SetVariable",
+                      "runAfter": {
+                        "Set_Users": [
+                          "Succeeded"
+                        ]
+                      },
+                      "inputs": {
+                        "name": "nextUrl",
+                        "value": "@{coalesce(body('Get_Page')?['@odata.nextLink'], '')}"
+                      }
+                    }
+                  }
+                },
+                "Filter_Eligible": {
+                  "type": "Query",
+                  "runAfter": {
+                    "Read_All_Users": [
+                      "Succeeded"
+                    ]
+                  },
+                  "inputs": {
+                    "from": "@variables('users')",
+                    "where": "@and(or(equals(outputs('Get_Request')?['only'], ''), equals(item()?['id'], outputs('Get_Request')?['only'])), equals(item()?['accountEnabled'], true), or(contains(string(coalesce(item()?['identities'], json('[]'))), 'emailAddress'), contains(string(coalesce(item()?['identities'], json('[]'))), 'federated')), not(contains(parameters('excludeIds'), item()?['id'])), not(contains(outputs('Get_Request')?['exclude'], item()?['id'])), less(coalesce(item()?['signInActivity']?['lastSuccessfulSignInDateTime'], item()?['signInActivity']?['lastSignInDateTime'], item()?['createdDateTime']), addDays(utcNow(), mul(-1, parameters('inactiveDays')))))"
+                  }
+                },
+                "Is_Run": {
+                  "type": "If",
+                  "runAfter": {
+                    "Filter_Eligible": [
+                      "Succeeded"
+                    ]
+                  },
+                  "expression": {
+                    "and": [
+                      {
+                        "equals": [
+                          "@outputs('Get_Request')?['mode']",
+                          "run"
+                        ]
+                      }
+                    ]
+                  },
+                  "actions": {
+                    "Is_Fresh": {
+                      "type": "If",
+                      "runAfter": {},
+                      "expression": {
+                        "and": [
+                          {
+                            "equals": [
+                              "@outputs('Get_Request')?['fresh']",
+                              true
+                            ]
+                          },
+                          {
+                            "greater": [
+                              "@length(body('Filter_Eligible'))",
+                              0
+                            ]
+                          }
+                        ]
+                      },
+                      "actions": {
+                        "Respond_Started": {
+                          "type": "Response",
+                          "kind": "Http",
+                          "runAfter": {},
+                          "inputs": {
+                            "statusCode": 200,
+                            "headers": {
+                              "Content-Type": "text/html; charset=utf-8"
+                            },
+                            "body": "<html><body style=\"font-family:Segoe UI,Arial;margin:30px\"><h2 style=\"color:#107c10\">Disabling @{length(body('Filter_Eligible'))} account(s)</h2><p>Approved by: <b>@{outputs('Get_Request')?['approvedBy']}</b></p><p>The accounts are being disabled now. A summary email with the result for each account will be sent to the administrators in a few minutes.</p></body></html>"
+                          }
+                        },
+                        "For_each_account": {
+                          "type": "Foreach",
+                          "runAfter": {
+                            "Respond_Started": [
+                              "Succeeded"
+                            ]
+                          },
+                          "foreach": "@body('Filter_Eligible')",
+                          "runtimeConfiguration": {
+                            "concurrency": {
+                              "repetitions": 10
+                            }
+                          },
+                          "actions": {
+                            "Disable_One": {
+                              "type": "Http",
+                              "runAfter": {},
+                              "inputs": {
+                                "method": "PATCH",
+                                "uri": "https://graph.microsoft.com/v1.0/users/@{item()?['id']}",
+                                "headers": {
+                                  "Content-Type": "application/json"
+                                },
+                                "body": {
+                                  "accountEnabled": false
+                                },
+                                "authentication": {
+                                  "type": "ActiveDirectoryOAuth",
+                                  "authority": "https://login.microsoftonline.com",
+                                  "tenant": "@parameters('externalTenantId')",
+                                  "audience": "https://graph.microsoft.com",
+                                  "clientId": "@parameters('clientId')",
+                                  "secret": "@body('Get_Secret')?['value']"
+                                }
+                              },
+                              "runtimeConfiguration": {
+                                "secureData": {
+                                  "properties": [
+                                    "inputs"
+                                  ]
+                                }
+                              }
+                            },
+                            "Record_Disabled": {
+                              "type": "AppendToArrayVariable",
+                              "runAfter": {
+                                "Disable_One": [
+                                  "Succeeded"
+                                ]
+                              },
+                              "inputs": {
+                                "name": "results",
+                                "value": "@{concat('<tr><td>', replace(replace(replace(coalesce(item()?['displayName'], '(no name)'), '&', '&amp;'), '<', '&lt;'), '>', '&gt;'), '</td><td>', replace(replace(replace(coalesce(item()?['mail'], item()?['identities']?[0]?['issuerAssignedId'], item()?['userPrincipalName'], ''), '&', '&amp;'), '<', '&lt;'), '>', '&gt;'), '</td><td>', if(empty(coalesce(item()?['signInActivity']?['lastSuccessfulSignInDateTime'], item()?['signInActivity']?['lastSignInDateTime'], '')), concat('Never (created ', formatDateTime(item()?['createdDateTime'], 'yyyy-MM-dd'), ')'), formatDateTime(coalesce(item()?['signInActivity']?['lastSuccessfulSignInDateTime'], item()?['signInActivity']?['lastSignInDateTime']), 'yyyy-MM-dd')), '</td><td style=\"color:#107c10\">Disabled</td></tr>')}"
+                              }
+                            },
+                            "Record_Failed": {
+                              "type": "AppendToArrayVariable",
+                              "runAfter": {
+                                "Disable_One": [
+                                  "Failed",
+                                  "TimedOut"
+                                ]
+                              },
+                              "inputs": {
+                                "name": "results",
+                                "value": "@{concat('<tr><td>', replace(replace(replace(coalesce(item()?['displayName'], '(no name)'), '&', '&amp;'), '<', '&lt;'), '>', '&gt;'), '</td><td>', replace(replace(replace(coalesce(item()?['mail'], item()?['identities']?[0]?['issuerAssignedId'], item()?['userPrincipalName'], ''), '&', '&amp;'), '<', '&lt;'), '>', '&gt;'), '</td><td>', if(empty(coalesce(item()?['signInActivity']?['lastSuccessfulSignInDateTime'], item()?['signInActivity']?['lastSignInDateTime'], '')), concat('Never (created ', formatDateTime(item()?['createdDateTime'], 'yyyy-MM-dd'), ')'), formatDateTime(coalesce(item()?['signInActivity']?['lastSuccessfulSignInDateTime'], item()?['signInActivity']?['lastSignInDateTime']), 'yyyy-MM-dd')), '</td><td style=\"color:#c50f1f\">FAILED - not changed</td></tr>')}"
+                              }
+                            }
+                          }
+                        },
+                        "Recipients": {
+                          "type": "Select",
+                          "runAfter": {
+                            "For_each_account": [
+                              "Succeeded",
+                              "Failed"
+                            ]
+                          },
+                          "inputs": {
+                            "from": "@split(parameters('mailTo'), ',')",
+                            "select": {
+                              "emailAddress": {
+                                "address": "@trim(item())"
+                              }
+                            }
+                          }
+                        },
+                        "Send_Summary": {
+                          "type": "Http",
+                          "runAfter": {
+                            "Recipients": [
+                              "Succeeded"
+                            ]
+                          },
+                          "inputs": {
+                            "method": "POST",
+                            "uri": "https://graph.microsoft.com/v1.0/users/@{parameters('mailFrom')}/sendMail",
+                            "authentication": {
+                              "type": "ManagedServiceIdentity",
+                              "audience": "https://graph.microsoft.com"
+                            },
+                            "headers": {
+                              "Content-Type": "application/json"
+                            },
+                            "body": {
+                              "message": {
+                                "subject": "@{parameters('titlePrefix')}: Bulk External ID disabled",
+                                "body": {
+                                  "contentType": "HTML",
+                                  "content": "<p>Approved by: <b>@{outputs('Get_Request')?['approvedBy']}</b> (signed in with Microsoft Entra ID) at @{convertFromUtc(utcNow(), 'UTC', 'yyyy-MM-dd HH:mm')} region time.</p><p>Below @{sub(length(variables('results')), sub(length(split(join(variables('results'), ''), 'FAILED - not changed')), 1))} account(s) were disabled.</p><table border=\"1\" cellpadding=\"6\" cellspacing=\"0\" style=\"border-collapse:collapse;font-family:Segoe UI,Arial;font-size:13px\"><tr style=\"background:#f0f0f0\"><th>Name</th><th>Email</th><th>Last sign-in</th><th>Result</th></tr>@{join(variables('results'), '')}</table>"
+                                },
+                                "toRecipients": "@body('Recipients')"
+                              },
+                              "saveToSentItems": true
+                            }
+                          }
+                        }
+                      },
+                      "else": {
+                        "actions": {
+                          "Respond_Expired": {
+                            "type": "Response",
+                            "kind": "Http",
+                            "runAfter": {},
+                            "inputs": {
+                              "statusCode": 200,
+                              "headers": {
+                                "Content-Type": "text/html; charset=utf-8"
+                              },
+                              "body": "<html><body style=\"font-family:Segoe UI,Arial;margin:30px\"><h2>No action taken</h2><p>The review page expired (15 minutes) or no selected account is still eligible. Open <i>Review all</i> from the report email again.</p></body></html>"
+                            }
+                          }
+                        }
+                      }
+                    }
+                  },
+                  "else": {
+                    "actions": {
+                      "Bulk_Rows": {
+                        "type": "Select",
+                        "runAfter": {},
+                        "inputs": {
+                          "from": "@body('Filter_Eligible')",
+                          "select": "@concat('<tr><td><input type=\"checkbox\" class=\"u\" checked value=\"', item()?['id'], '\"></td><td>', replace(replace(replace(coalesce(item()?['displayName'], '(no name)'), '&', '&amp;'), '<', '&lt;'), '>', '&gt;'), '</td><td>', replace(replace(replace(coalesce(item()?['mail'], item()?['identities']?[0]?['issuerAssignedId'], item()?['userPrincipalName'], ''), '&', '&amp;'), '<', '&lt;'), '>', '&gt;'), '</td><td>', if(empty(coalesce(item()?['signInActivity']?['lastSuccessfulSignInDateTime'], item()?['signInActivity']?['lastSignInDateTime'], '')), concat('Never (created ', formatDateTime(item()?['createdDateTime'], 'yyyy-MM-dd'), ')'), formatDateTime(coalesce(item()?['signInActivity']?['lastSuccessfulSignInDateTime'], item()?['signInActivity']?['lastSignInDateTime']), 'yyyy-MM-dd')), '</td></tr>')"
+                        }
+                      },
+                      "Respond_Review_Page": {
+                        "type": "Response",
+                        "kind": "Http",
+                        "runAfter": {
+                          "Bulk_Rows": [
+                            "Succeeded"
+                          ]
+                        },
+                        "inputs": {
+                          "statusCode": 200,
+                          "headers": {
+                            "Content-Type": "text/html; charset=utf-8"
+                          },
+                          "body": "@{concat('<html><head><meta charset=\"utf-8\"><title>Inactive External ID accounts</title></head><body style=\"font-family:Segoe UI,Arial;margin:30px\"><h2>Inactive ', parameters('titlePrefix'), ' accounts - review</h2><p><b>', length(body('Filter_Eligible')), '</b> customer account(s) with no successful sign-in for ', parameters('inactiveDays'), '+ days (', utcNow('yyyy-MM-dd HH:mm'), ' UTC). All are selected. Untick any account that must stay enabled, then select <b>Disable selected accounts</b>. Each account is checked again before it is disabled; disabled accounts can be re-enabled in Microsoft Entra External ID.</p><p><button type=\"button\" onclick=\"sa(true)\">Select all</button> <button type=\"button\" onclick=\"sa(false)\">Select none</button> <span id=\"cnt\"></span></p><table border=\"1\" cellpadding=\"6\" cellspacing=\"0\" style=\"border-collapse:collapse;font-size:13px\"><tr style=\"background:#f0f0f0\"><th></th><th>Name</th><th>Email</th><th>Last sign-in</th></tr>', join(body('Bulk_Rows'), ''), '</table><p><button type=\"button\" onclick=\"go()\" style=\"background:#c50f1f;color:#fff;border:0;padding:10px 18px;font-size:14px;cursor:pointer\">Disable selected accounts</button></p><p style=\"color:#666;font-size:12px\">This page is valid for 15 minutes.</p><script>var U=new URL(location.href);[\"mode\",\"ts\",\"exclude\",\"only\"].forEach(function(k){U.searchParams.delete(k)});var B=U.toString();var T=\"', ticks(utcNow()), '\";var O=\"', if(empty(outputs('Get_Request')?['only']), '', coalesce(first(body('Filter_Eligible'))?['id'], '')), '\";function c(){return document.querySelectorAll(\"input.u:checked\").length}function u(){document.getElementById(\"cnt\").textContent=c()+\" selected\"}function sa(v){document.querySelectorAll(\"input.u\").forEach(function(x){x.checked=v});u()}function go(){var n=c();if(n==0){alert(\"No accounts selected.\");return}var ex=[];document.querySelectorAll(\"input.u\").forEach(function(x){if(!x.checked)ex.push(x.value)});if(!confirm(\"Disable \"+n+\" account(s)? They will no longer be able to sign in to the Power Pages site.\"))return;location.href=B+\"&mode=run&ts=\"+T+(O?\"&only=\"+O:\"\")+\"&exclude=\"+ex.join(\",\")}document.addEventListener(\"change\",u);u();</script></body></html>')}"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "Respond_Error": {
+              "type": "Response",
+              "kind": "Http",
+              "runAfter": {
+                "Main": [
+                  "Failed",
+                  "TimedOut"
+                ]
+              },
+              "inputs": {
+                "statusCode": 500,
+                "headers": {
+                  "Content-Type": "text/html; charset=utf-8"
+                },
+                "body": "<html><body style=\"font-family:Segoe UI,Arial;margin:30px\"><h2>Something went wrong</h2><p>Check the run history of Logic App @{workflow()?['name']}. If a summary email arrives, it lists what was changed.</p></body></html>"
+              }
+            }
+          },
+          "outputs": {}
+        },
+        "parameters": {
+          "externalTenantId": {
+            "value": "[parameters('externalTenantId')]"
+          },
+          "clientId": {
+            "value": "[parameters('clientId')]"
+          },
+          "keyVaultUri": {
+            "value": "[concat('https://', variables('kvName'), '.vault.azure.net')]"
+          },
+          "inactiveDays": {
+            "value": "[parameters('inactiveDays')]"
+          },
+          "mailFrom": {
+            "value": "[parameters('mailFrom')]"
+          },
+          "mailTo": {
+            "value": "[parameters('mailTo')]"
+          },
+          "excludeIds": {
+            "value": "[parameters('excludeIds')]"
+          },
+          "secretName": {
+            "value": "[parameters('secretName')]"
+          },
+          "titlePrefix": {
+            "value": "[variables('titlePrefix')]"
+          }
+        },
+        "accessControl": {
+          "triggers": {
+            "openAuthenticationPolicies": {
+              "policies": {
+                "ReviewFunctionOnly": {
+                  "type": "AAD",
+                  "claims": [
+                    {
+                      "name": "iss",
+                      "value": "[concat('https://sts.windows.net/', parameters('reviewIssuerTenantId'), '/')]"
+                    },
+                    {
+                      "name": "aud",
+                      "value": "[parameters('reviewAudience')]"
+                    },
+                    {
+                      "name": "appid",
+                      "value": "[parameters('reviewFunctionAppId')]"
+                    }
+                  ]
+                }
+              }
+            },
+            "sasAuthenticationPolicy": {
+              "state": "Disabled"
+            }
+          }
+        }
+      }
+    },
+    {
+      "type": "Microsoft.Logic/workflows",
+      "apiVersion": "2019-05-01",
+      "name": "[variables('laReport')]",
+      "location": "[parameters('location')]",
+      "identity": {
+        "type": "SystemAssigned"
+      },
+      "properties": {
+        "state": "Enabled",
+        "definition": {
+          "$schema": "https://schema.management.azure.com/providers/Microsoft.Logic/schemas/2016-06-01/workflowdefinition.json#",
+          "contentVersion": "1.0.0.0",
+          "parameters": {
+            "externalTenantId": {
+              "type": "String",
+              "defaultValue": ""
+            },
+            "clientId": {
+              "type": "String",
+              "defaultValue": ""
+            },
+            "keyVaultUri": {
+              "type": "String",
+              "defaultValue": ""
+            },
+            "secretName": {
+              "type": "String",
+              "defaultValue": "extid-graph-client-secret"
+            },
+            "inactiveDays": {
+              "type": "Int",
+              "defaultValue": 90
+            },
+            "mailFrom": {
+              "type": "String",
+              "defaultValue": ""
+            },
+            "mailTo": {
+              "type": "String",
+              "defaultValue": ""
+            },
+            "excludeIds": {
+              "type": "Array",
+              "defaultValue": []
+            },
+            "sendWhenEmpty": {
+              "type": "Bool",
+              "defaultValue": false
+            },
+            "bulkUrl": {
+              "type": "SecureString",
+              "defaultValue": ""
+            },
+            "titlePrefix": {
+              "type": "String",
+              "defaultValue": "Power Pages"
+            }
+          },
+          "triggers": {
+            "Weekly_Monday_0600": {
+              "type": "Recurrence",
+              "recurrence": {
+                "frequency": "Week",
+                "interval": 1,
+                "timeZone": "UTC",
+                "schedule": {
+                  "weekDays": [
+                    "Monday"
+                  ],
+                  "hours": [
+                    6
+                  ],
+                  "minutes": [
+                    0
+                  ]
+                }
+              }
+            }
+          },
+          "actions": {
+            "Init_Users": {
+              "type": "InitializeVariable",
+              "runAfter": {},
+              "inputs": {
+                "variables": [
+                  {
+                    "name": "users",
+                    "type": "array",
+                    "value": []
+                  }
+                ]
+              }
+            },
+            "Init_NextUrl": {
+              "type": "InitializeVariable",
+              "runAfter": {
+                "Init_Users": [
+                  "Succeeded"
+                ]
+              },
+              "inputs": {
+                "variables": [
+                  {
+                    "name": "nextUrl",
+                    "type": "string",
+                    "value": "https://graph.microsoft.com/v1.0/users?$select=id,displayName,mail,userPrincipalName,accountEnabled,identities,createdDateTime,signInActivity&$top=500"
+                  }
+                ]
+              }
+            },
+            "Get_Secret": {
+              "type": "Http",
+              "runAfter": {
+                "Init_NextUrl": [
+                  "Succeeded"
+                ]
+              },
+              "inputs": {
+                "method": "GET",
+                "uri": "@{parameters('keyVaultUri')}/secrets/@{parameters('secretName')}?api-version=7.4",
+                "authentication": {
+                  "type": "ManagedServiceIdentity",
+                  "audience": "https://vault.azure.net"
+                }
+              },
+              "runtimeConfiguration": {
+                "secureData": {
+                  "properties": [
+                    "outputs"
+                  ]
+                }
+              }
+            },
+            "Read_All_Users": {
+              "type": "Until",
+              "runAfter": {
+                "Get_Secret": [
+                  "Succeeded"
+                ]
+              },
+              "expression": "@equals(variables('nextUrl'), '')",
+              "limit": {
+                "count": 100,
+                "timeout": "PT30M"
+              },
+              "actions": {
+                "Get_Page": {
+                  "type": "Http",
+                  "runAfter": {},
+                  "inputs": {
+                    "method": "GET",
+                    "uri": "@variables('nextUrl')",
+                    "authentication": {
+                      "type": "ActiveDirectoryOAuth",
+                      "authority": "https://login.microsoftonline.com",
+                      "tenant": "@parameters('externalTenantId')",
+                      "audience": "https://graph.microsoft.com",
+                      "clientId": "@parameters('clientId')",
+                      "secret": "@body('Get_Secret')?['value']"
+                    }
+                  },
+                  "runtimeConfiguration": {
+                    "secureData": {
+                      "properties": [
+                        "inputs"
+                      ]
+                    }
+                  }
+                },
+                "Merge_Page": {
+                  "type": "Compose",
+                  "runAfter": {
+                    "Get_Page": [
+                      "Succeeded"
+                    ]
+                  },
+                  "inputs": "@union(variables('users'), coalesce(body('Get_Page')?['value'], json('[]')))"
+                },
+                "Set_Users": {
+                  "type": "SetVariable",
+                  "runAfter": {
+                    "Merge_Page": [
+                      "Succeeded"
+                    ]
+                  },
+                  "inputs": {
+                    "name": "users",
+                    "value": "@outputs('Merge_Page')"
+                  }
+                },
+                "Set_NextUrl": {
+                  "type": "SetVariable",
+                  "runAfter": {
+                    "Set_Users": [
+                      "Succeeded"
+                    ]
+                  },
+                  "inputs": {
+                    "name": "nextUrl",
+                    "value": "@{coalesce(body('Get_Page')?['@odata.nextLink'], '')}"
+                  }
+                }
+              }
+            },
+            "Filter_Inactive_Customers": {
+              "type": "Query",
+              "runAfter": {
+                "Read_All_Users": [
+                  "Succeeded"
+                ]
+              },
+              "inputs": {
+                "from": "@variables('users')",
+                "where": "@and(equals(item()?['accountEnabled'], true), or(contains(string(coalesce(item()?['identities'], json('[]'))), 'emailAddress'), contains(string(coalesce(item()?['identities'], json('[]'))), 'federated')), not(contains(parameters('excludeIds'), item()?['id'])), less(coalesce(item()?['signInActivity']?['lastSuccessfulSignInDateTime'], item()?['signInActivity']?['lastSignInDateTime'], item()?['createdDateTime']), addDays(utcNow(), mul(-1, parameters('inactiveDays')))))"
+              }
+            },
+            "Build_Rows": {
+              "type": "Select",
+              "runAfter": {
+                "Filter_Inactive_Customers": [
+                  "Succeeded"
+                ]
+              },
+              "inputs": {
+                "from": "@body('Filter_Inactive_Customers')",
+                "select": "@concat('<tr><td>', replace(replace(replace(coalesce(item()?['displayName'], '(no name)'), '&', '&amp;'), '<', '&lt;'), '>', '&gt;'), '</td><td>', replace(replace(coalesce(item()?['mail'], item()?['identities']?[0]?['issuerAssignedId'], item()?['userPrincipalName'], ''), '<', '&lt;'), '>', '&gt;'), '</td><td>', if(empty(coalesce(item()?['signInActivity']?['lastSuccessfulSignInDateTime'], item()?['signInActivity']?['lastSignInDateTime'], '')), concat('Never (created ', formatDateTime(item()?['createdDateTime'], 'yyyy-MM-dd'), ')'), formatDateTime(coalesce(item()?['signInActivity']?['lastSuccessfulSignInDateTime'], item()?['signInActivity']?['lastSignInDateTime']), 'yyyy-MM-dd')), '</td><td><a href=\"', parameters('bulkUrl'), '&only=', item()?['id'], '\">Review / disable</a></td></tr>')"
+              }
+            },
+            "Compose_Body": {
+              "type": "Compose",
+              "runAfter": {
+                "Build_Rows": [
+                  "Succeeded"
+                ]
+              },
+              "inputs": "@concat('<p>', parameters('titlePrefix'), ' (Entra External ID) customer accounts with no sign-in for <b>', parameters('inactiveDays'), '+ days</b>: <b>', length(body('Filter_Inactive_Customers')), '</b> (of ', length(variables('users')), ' accounts checked, ', convertFromUtc(utcNow(), 'UTC', 'yyyy-MM-dd HH:mm'), ' region time).</p><p>For selecting multiple accounts use <b>Review all and disable in bulk</b>. For a single account select <i>Review / disable</i> in its row. A confirmation page opens first; the account is disabled only after you confirm. Disabled accounts cannot sign in and can be re-enabled in Microsoft Entra External ID.</p><p><a href=\"', parameters('bulkUrl'), '\">Review all and disable in bulk</a></p><table border=\"1\" cellpadding=\"6\" cellspacing=\"0\" style=\"border-collapse:collapse;font-family:Segoe UI,Arial;font-size:13px\"><tr style=\"background:#f0f0f0\"><th>Name</th><th>Email</th><th>Last sign-in</th><th>Action</th></tr>', join(body('Build_Rows'), ''), '</table><p style=\"color:#666;font-size:12px\">Sent by Logic App ', workflow()?['name'], '. Administrators and accounts in the exclusion list are never listed.</p>')"
+            },
+            "Recipients": {
+              "type": "Select",
+              "runAfter": {
+                "Compose_Body": [
+                  "Succeeded"
+                ]
+              },
+              "inputs": {
+                "from": "@split(parameters('mailTo'), ',')",
+                "select": {
+                  "emailAddress": {
+                    "address": "@trim(item())"
+                  }
+                }
+              }
+            },
+            "Should_Send": {
+              "type": "If",
+              "runAfter": {
+                "Recipients": [
+                  "Succeeded"
+                ]
+              },
+              "expression": {
+                "or": [
+                  {
+                    "greater": [
+                      "@length(body('Filter_Inactive_Customers'))",
+                      0
+                    ]
+                  },
+                  {
+                    "equals": [
+                      "@parameters('sendWhenEmpty')",
+                      true
+                    ]
+                  }
+                ]
+              },
+              "actions": {
+                "Send_Report": {
+                  "type": "Http",
+                  "runAfter": {},
+                  "inputs": {
+                    "method": "POST",
+                    "uri": "https://graph.microsoft.com/v1.0/users/@{parameters('mailFrom')}/sendMail",
+                    "authentication": {
+                      "type": "ManagedServiceIdentity",
+                      "audience": "https://graph.microsoft.com"
+                    },
+                    "headers": {
+                      "Content-Type": "application/json"
+                    },
+                    "body": {
+                      "message": {
+                        "subject": "@{parameters('titlePrefix')}: @{length(body('Filter_Inactive_Customers'))} External ID account(s) inactive for @{parameters('inactiveDays')}+ days",
+                        "body": {
+                          "contentType": "HTML",
+                          "content": "@{outputs('Compose_Body')}"
+                        },
+                        "toRecipients": "@body('Recipients')"
+                      },
+                      "saveToSentItems": true
+                    }
+                  }
+                }
+              },
+              "else": {
+                "actions": {}
+              }
+            }
+          },
+          "outputs": {}
+        },
+        "parameters": {
+          "externalTenantId": {
+            "value": "[parameters('externalTenantId')]"
+          },
+          "clientId": {
+            "value": "[parameters('clientId')]"
+          },
+          "keyVaultUri": {
+            "value": "[concat('https://', variables('kvName'), '.vault.azure.net')]"
+          },
+          "inactiveDays": {
+            "value": "[parameters('inactiveDays')]"
+          },
+          "mailFrom": {
+            "value": "[parameters('mailFrom')]"
+          },
+          "mailTo": {
+            "value": "[parameters('mailTo')]"
+          },
+          "excludeIds": {
+            "value": "[parameters('excludeIds')]"
+          },
+          "sendWhenEmpty": {
+            "value": "[parameters('sendWhenEmpty')]"
+          },
+          "bulkUrl": {
+            "value": "[parameters('reviewUrl')]"
+          },
+          "secretName": {
+            "value": "[parameters('secretName')]"
+          },
+          "titlePrefix": {
+            "value": "[variables('titlePrefix')]"
+          }
+        }
+      },
+      "dependsOn": [
+        "[resourceId('Microsoft.Logic/workflows', variables('laBulk'))]"
+      ]
+    },
+    {
+      "type": "Microsoft.Resources/deployments",
+      "apiVersion": "2022-09-01",
+      "name": "[concat('extid-keyvault-access', variables('suffix'))]",
+      "resourceGroup": "[variables('kvRg')]",
+      "dependsOn": [
+        "[resourceId('Microsoft.Logic/workflows', variables('laBulk'))]",
+        "[resourceId('Microsoft.Logic/workflows', variables('laReport'))]",
+        "[resourceId('Microsoft.KeyVault/vaults', variables('kvName'))]"
+      ],
+      "properties": {
+        "mode": "Incremental",
+        "expressionEvaluationOptions": {
+          "scope": "inner"
+        },
+        "parameters": {
+          "kvName": {
+            "value": "[variables('kvName')]"
+          },
+          "useRbac": {
+            "value": "[if(parameters('useExistingKeyVault'), parameters('keyVaultUsesRbac'), true())]"
+          },
+          "adminObjectId": {
+            "value": "[parameters('adminObjectId')]"
+          },
+          "bulkPrincipalId": {
+            "value": "[reference(resourceId('Microsoft.Logic/workflows', variables('laBulk')), '2019-05-01', 'full').identity.principalId]"
+          },
+          "reportPrincipalId": {
+            "value": "[reference(resourceId('Microsoft.Logic/workflows', variables('laReport')), '2019-05-01', 'full').identity.principalId]"
+          }
+        },
+        "template": {
+          "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
+          "contentVersion": "1.0.0.0",
+          "parameters": {
+            "kvName": {
+              "type": "string"
+            },
+            "useRbac": {
+              "type": "bool"
+            },
+            "adminObjectId": {
+              "type": "string"
+            },
+            "bulkPrincipalId": {
+              "type": "string"
+            },
+            "reportPrincipalId": {
+              "type": "string"
+            }
+          },
+          "resources": [
+            {
+              "condition": "[parameters('useRbac')]",
+              "type": "Microsoft.Authorization/roleAssignments",
+              "apiVersion": "2022-04-01",
+              "name": "[guid(resourceId('Microsoft.KeyVault/vaults', parameters('kvName')), parameters('bulkPrincipalId'), '4633458b-17de-408a-b874-0445c86b69e6')]",
+              "scope": "[concat('Microsoft.KeyVault/vaults/', parameters('kvName'))]",
+              "properties": {
+                "roleDefinitionId": "[subscriptionResourceId('Microsoft.Authorization/roleDefinitions', '4633458b-17de-408a-b874-0445c86b69e6')]",
+                "principalId": "[parameters('bulkPrincipalId')]",
+                "principalType": "ServicePrincipal"
+              }
+            },
+            {
+              "condition": "[parameters('useRbac')]",
+              "type": "Microsoft.Authorization/roleAssignments",
+              "apiVersion": "2022-04-01",
+              "name": "[guid(resourceId('Microsoft.KeyVault/vaults', parameters('kvName')), parameters('reportPrincipalId'), '4633458b-17de-408a-b874-0445c86b69e6')]",
+              "scope": "[concat('Microsoft.KeyVault/vaults/', parameters('kvName'))]",
+              "properties": {
+                "roleDefinitionId": "[subscriptionResourceId('Microsoft.Authorization/roleDefinitions', '4633458b-17de-408a-b874-0445c86b69e6')]",
+                "principalId": "[parameters('reportPrincipalId')]",
+                "principalType": "ServicePrincipal"
+              }
+            },
+            {
+              "condition": "[and(parameters('useRbac'), not(empty(parameters('adminObjectId'))))]",
+              "type": "Microsoft.Authorization/roleAssignments",
+              "apiVersion": "2022-04-01",
+              "name": "[guid(resourceId('Microsoft.KeyVault/vaults', parameters('kvName')), parameters('adminObjectId'), 'b86a8fe4-44ce-4948-aee5-eccb2c155cd7')]",
+              "scope": "[concat('Microsoft.KeyVault/vaults/', parameters('kvName'))]",
+              "properties": {
+                "roleDefinitionId": "[subscriptionResourceId('Microsoft.Authorization/roleDefinitions', 'b86a8fe4-44ce-4948-aee5-eccb2c155cd7')]",
+                "principalId": "[parameters('adminObjectId')]"
+              }
+            },
+            {
+              "condition": "[not(parameters('useRbac'))]",
+              "type": "Microsoft.KeyVault/vaults/accessPolicies",
+              "apiVersion": "2023-07-01",
+              "name": "[concat(parameters('kvName'), '/add')]",
+              "properties": {
+                "accessPolicies": "[concat(createArray(createObject('tenantId', subscription().tenantId, 'objectId', parameters('bulkPrincipalId'), 'permissions', createObject('secrets', createArray('get'))), createObject('tenantId', subscription().tenantId, 'objectId', parameters('reportPrincipalId'), 'permissions', createObject('secrets', createArray('get')))), if(empty(parameters('adminObjectId')), createArray(), createArray(createObject('tenantId', subscription().tenantId, 'objectId', parameters('adminObjectId'), 'permissions', createObject('secrets', createArray('get', 'list', 'set'))))))]"
+              }
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "outputs": {
+    "keyVaultName": {
+      "type": "string",
+      "value": "[variables('kvName')]"
+    },
+    "reportPrincipalId": {
+      "type": "string",
+      "value": "[reference(resourceId('Microsoft.Logic/workflows', variables('laReport')), '2019-05-01', 'full').identity.principalId]"
+    },
+    "bulkPrincipalId": {
+      "type": "string",
+      "value": "[reference(resourceId('Microsoft.Logic/workflows', variables('laBulk')), '2019-05-01', 'full').identity.principalId]"
+    },
+    "secretToCreate": {
+      "type": "string",
+      "value": "[concat('Key Vault ', variables('kvName'), ' > Secrets > ', parameters('secretName'))]"
+    },
+    "reportLogicApp": {
+      "type": "string",
+      "value": "[variables('laReport')]"
+    },
+    "bulkLogicApp": {
+      "type": "string",
+      "value": "[variables('laBulk')]"
+    },
+    "bulkTriggerUrl": {
+      "type": "string",
+      "value": "[listCallbackUrl(resourceId('Microsoft.Logic/workflows/triggers', variables('laBulk'), 'manual'), '2019-05-01').value]"
+    },
+    "reviewUrl": {
+      "type": "string",
+      "value": "[parameters('reviewUrl')]"
+    }
+  }
+}
