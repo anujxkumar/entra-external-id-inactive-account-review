@@ -3,6 +3,18 @@
 > **Use this when:** a Power Pages portal (or any app) signs customers in with **Microsoft Entra External ID**, and accounts with no sign-in for N days must be **reviewed weekly** and **disabled by an approved admin**, with an audit trail, without runbooks, VMs, storage keys or new secrets.
 > **Platforms:** Entra External ID, Microsoft Graph, Azure Logic Apps (Consumption), Azure Functions (Flex Consumption, Python) with Easy Auth, Azure Key Vault, Exchange Online (Mail.Send) · **Effort:** ~1 h incl. app registrations · **Risk:** Medium (disables accounts; every disable needs an approver)
 
+**At a glance**
+
+```mermaid
+flowchart LR
+  A["Entra External ID<br/>customer accounts"] --> B["Graph: last<br/>sign-in activity"]
+  B --> C{"Inactive past<br/>threshold?"}
+  C -- no --> D["Keep"]
+  C -- yes --> E["Notify user"]
+  E --> F["Disable"]
+  F --> G["Delete after<br/>grace period"]
+```
+
 ## Contents
 - [Repository files](#repository-files)
 - [1. How it works](#1-how-it-works)
