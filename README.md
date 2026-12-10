@@ -3,6 +3,13 @@
 > **Use this when:** a Power Pages portal (or any app) signs customers in with **Microsoft Entra External ID**, and accounts with no sign-in for N days must be **reviewed weekly** and **disabled by an approved admin**, with an audit trail, without runbooks, VMs, storage keys or new secrets.
 > **Platforms:** Entra External ID, Microsoft Graph, Azure Logic Apps (Consumption), Azure Functions (Flex Consumption, Python) with Easy Auth, Azure Key Vault, Exchange Online (Mail.Send) · **Effort:** ~1 h incl. app registrations · **Risk:** Medium (disables accounts; every disable needs an approver)
 
+> [!NOTE]
+> **In plain words:** Customer accounts on a website pile up, and accounts nobody uses are a security risk. This guide builds a weekly review: it lists accounts that haven't signed in for a set number of days, emails an admin, and disables them only when that admin approves, keeping a record of every decision.
+>
+> **Who it helps:** Anyone running a customer portal that uses Microsoft Entra External ID for sign-in.  
+> **What you end up with:** A hands-off weekly clean-up with approvals and an audit trail, and no new servers or passwords to look after.  
+> **Real-world size:** About an hour to set up.
+
 **At a glance**
 
 ```mermaid
