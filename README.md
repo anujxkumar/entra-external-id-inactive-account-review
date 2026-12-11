@@ -224,6 +224,15 @@ Validated on a fresh deployment with new names in a test tenant: all steps succe
 
 ---
 
+## Symptoms and error messages this guide helps with
+
+If you searched for one of these, you're in the right place:
+
+- **Find inactive users in Microsoft Entra External ID**: Using `signInActivity` with Microsoft Graph.
+- **`lastSignInDateTime` is empty or null for some users**: Users who never signed in, or missing AuditLog.Read.All permission.
+- **Graph `Authorization_RequestDenied` reading sign-in activity**: App permissions and admin consent.
+- **Automate approval before disabling customer accounts**: Logic Apps and Azure Function design.
+
 ## References
 **Entra External ID and Graph**
 - [Microsoft Entra External ID overview](https://learn.microsoft.com/entra/external-id/external-identities-overview)
